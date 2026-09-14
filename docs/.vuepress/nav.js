@@ -12,6 +12,7 @@ module.exports = [
             { text: 'Vuex', link: '/know/Vuex/vue_vuex1' },
             { text: 'Linux', link: '/know/linux/command' },
             { text: 'git', link: '/know/git/cmd' },
+            { text: 'gis', link: '/know/gis/3dgs' },
         ]
     },
     {
