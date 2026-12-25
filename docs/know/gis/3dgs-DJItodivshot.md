@@ -17,8 +17,10 @@ tags:
 publish: true
 ---
 
-DIVSHOT内置空三为纯视觉算法、不读取EXIF GPS，导致航拍场景下大量照片丢失（如7000+张仅识别1030个相机位置）。本文提供三种外部空三方案：方案一通过Python脚本直接从DJI EXIF/XMP生成COLMAP位姿（秒级完成、推荐），方案二使用COLMAP GUI做视觉空三，方案三使用WebODM。
+DIVSHOT内置空三为纯视觉算法、不读取EXIF GPS，导致航拍场景下大量照片丢失（如7000+张仅识别1030个相机位置）。本文整理外部空三方案：首选 RealityScan 2.2 做软件空三导出 COLMAP；轻量方案用 Python 脚本（v5）直接从 DJI EXIF/XMP 生成位姿（秒级完成）；另附 COLMAP GUI、WebODM。
 <!-- more -->
+
+> **2026-12 更新**：软件空三（RealityScan 2.2 对齐 → 导出 COLMAP → DIVSHOT）实测比脚本方案更精准，已作为默认首选，详见 [RealityScan 2.2 空三 + DIVSHOT 方案](./3dgs-realityscan.md)。本文脚本已升级到 **v5**（修复了云台航向叠加 BUG、内参改用 XMP 自标定值），作为秒级备选保留。
 
 ## **1. 问题背景**
 
@@ -37,10 +39,13 @@ DIVSHOT 内置的空三（SfM）为**纯视觉算法**：完全靠图像特征�
 ```
 DJI 航片（EXIF 自带 GPS；RTK 机型 XMP 含厘米级坐标 + 云台姿态）
         │
-        ├──► 方案一：dji_exif_to_colmap.py 脚本直接生成 ──┐
-        │        （无需 COLMAP，秒级完成）                 │
+        ├──► 方案零：RealityScan 2.2 软件空三导出 COLMAP ──┐
+        │        （视觉 SfM + 平差，精度最高，首选）        │
         │                                                  ▼
-        │                                    COLMAP 格式 cameras.bin / images.bin
+        ├──► 方案一：dji_exif_to_colmap_v5.py 脚本直接生成 ─┐
+        │        （无需软件，秒级完成）                     │
+        │                                                  ▼
+        │                                  COLMAP 格式 cameras / images / points3D
         │        ┌─────────────────────────────────────────┘
         ├──► 方案二/三：COLMAP GUI / WebODM 空三 ──────────┘
         │        （视觉 + GPS 约束，产出 sparse/0/）
@@ -54,8 +59,9 @@ DJI 航片（EXIF 自带 GPS；RTK 机型 XMP 含厘米级坐标 + 云台姿态�
 
 **路径选择：**
 
-+ **RTK 机型、照片无明显畸变、追求最快落地** → 方案一（Python 脚本，推荐）
-+ **普通 GPS 机型、需要更高几何精度** → 方案二（COLMAP GUI）
++ **追求精度 / 默认首选** → RealityScan 2.2 软件空三导出 COLMAP（见 [专文](./3dgs-realityscan.md)）
++ **RTK 机型、追求秒级出结果 / 无软件环境** → 方案一（Python 脚本 v5）
++ **普通 GPS 机型、需要更高几何精度** → 方案二（COLMAP GUI）或 RealityScan
 + **想要 Web 界面 / 已有 WebODM 环境** → 方案三（WebODM）
 
 **可选升级（PPK 路线）：**
@@ -75,9 +81,11 @@ PPKRAW.BIN + timestamp.MRK + PPLOBS.OBS + PPKANV.NAV + 基站RINEX
 
 ---
 
-## **3. 方案一：Python 脚本直接生成（推荐，最快）**
+## **3. 方案一：Python 脚本直接生成（最快，备选）**
 
 **原理**：直接从每张大疆照片的 EXIF + XMP 中提取 RTK GPS 坐标和云台姿态角，转换成 COLMAP 的 `cameras.bin` / `images.bin`，**完全跳过 COLMAP 的视觉空三**——因为没有特征匹配，7000 张图几秒钟就能跑完。
+
+> 脚本当前版本为 `dji_exif_to_colmap_v5.py`（同目录提供）。v5 修复了 v4 的航向叠加 BUG、内参改用 XMP 自标定值，务必用新版。
 
 ### 3.1 前置条件
 
@@ -95,13 +103,13 @@ pip install piexif numpy
 ### 3.3 运行
 
 ```bash
-python dji_exif_to_colmap.py -i D:\photos\ -o D:\output\
+python dji_exif_to_colmap_v5.py -i D:\photos\ -o D:\output\
 ```
 
 多线程加速（7000 张图建议开 16 线程）：
 
 ```bash
-python dji_exif_to_colmap.py -i D:\photos\ -o D:\output\ -j 16
+python dji_exif_to_colmap_v5.py -i D:\photos\ -o D:\output\ -j 16
 ```
 
 ### 3.4 参数说明
@@ -119,7 +127,7 @@ python dji_exif_to_colmap.py -i D:\photos\ -o D:\output\ -j 16
 
 ```
 D:\output\
-    cameras.bin    相机内参（SIMPLE_RADIAL，焦距取自 EXIF）
+    cameras.bin    相机内参（SIMPLE_RADIAL，焦距优先取 XMP 自标定值）
     images.bin     ★ 每张图的位姿（四元数 + t = -R·C），最关键
     points3D.bin   空点云（DIVSHOT 随机初始化高斯球）
 ```
@@ -155,23 +163,26 @@ D:\output\
 
 2. **坐标归一化**：COLMAP 的 SfM 输出坐标系是紧凑的（±5m 量级），而 GPS ENU 坐标动辄几百米。脚本会自动**居中（减去质心）+ 缩放到目标范围**，对齐 COLMAP 输出的紧凑尺度，DIVSHOT 训练质量明显更好。
 
-3. **姿态来源**：脚本用 DJI 云台姿态角（精度 ~1°），而 COLMAP 用 SfM 优化结果（亚像素）。对 3DGS 训练来说云台角已足够——DIVSHOT 训练时几百轮梯度下降会自行修正。
+3. **云台航向是绝对航向，不能再叠加飞行航向**：DJI 的 `GimbalYawDegree` 已经是世界系（指北）的绝对航向。v4 错写成 `FlightYawDegree + GimbalYawDegree`，导致每张图绕竖轴多转约 90°（实测画面朝向与航迹方向中位偏差 **98.3°**）；v5 改为直接取云台 `yaw/pitch/roll`，同一份数据中位偏差降到 **0.7°**。`GimbalRollDegree` 常为 `180°`（相机倒装），照常参与旋转即可。
 
-4. **焦距/畸变**：脚本用 EXIF 原始值（`k=0`），COLMAP 用 BA 优化值。同样，DIVSHOT 训练时会自行优化，不影响使用。
+4. **内参优先用 XMP 自标定值**：大疆 XMP 自带 `CalibratedFocalLength` 与 `CalibratedOpticalCenterX/Y`（像素单位），比按 35mm 等效焦距换算更准。以 M3E 样本为例：自标定 `3725.15px`，旧版 24mm 等效算出 `3520px`，视场差 5.8%。v5 已改为优先读取自标定值，缺失时才回退 EXIF 换算。
 
-### 3.8 与 COLMAP 输出的对比
+5. **姿态/畸变来源的局限**：脚本的位姿直接来自云台角，没有联合平差；畸变固定 `k=0`（内参取自标定值）。这已经够 DIVSHOT 训练用，但论几何精度仍不如软件空三——能装 RealityScan 就优先用软件空三（见[专文](./3dgs-realityscan.md)）。
 
-| 维度 | COLMAP 空三输出 | Python 脚本输出 |
-|------|---------------|----------------|
-| 耗时（7000 张） | 6-12 小时 | **几秒** |
+### 3.8 与软件空三输出的对比
+
+| 维度 | 软件空三（COLMAP / RealityScan） | Python 脚本 v5 输出 |
+|------|-------------------------------|--------------------|
+| 耗时（7000 张） | 数小时级 | **几秒** |
 | 坐标系 | 紧凑（±5m） | ✅ 归一化后一致 |
 | `t = -R·C` | ✅ | ✅ |
-| 相机内参 | BA 优化 | EXIF 原始值（DIVSHOT 会优化） |
-| 姿态精度 | 亚像素 | ~1°（够用） |
-| 2D特征 / 3D点云 | 有 | 无（DIVSHOT 随机初始化） |
-| 输出文件 | cameras/images/points3D + rigs/frames | cameras/images/points3D |
+| 相机内参 | BA 联合优化 | XMP 自标定值（DIVSHOT 会继续优化） |
+| 姿态精度 | SfM 平差，亚像素级 | 云台角直出：与 DIVSHOT 自带 SfM 实测航向中位差 0.47°、俯仰系统偏 ~2°、焦距差 1.55% |
+| 畸变模型 | BA 优化 | `k=0`（固定） |
+| 3D 点云 | 有（可用于高斯初始化） | 无（DIVSHOT 随机初始化） |
+| 输出文件 | cameras / images / points3D | cameras / images / points3D |
 
-> **结论**：只要照片带 RTK GPS + 云台姿态，方案一可以直接替代 COLMAP，省掉数小时空三。
+> **结论**：RTK 航片用 v5 脚本，位姿与软件空三高度吻合（航向 ~0.5°），胜在秒级、零依赖；但软件空三多了平差和稀疏点云，出图更稳、更准。**默认走 RealityScan 2.2 空三，脚本作为快速通道兜底。**
 
 ---
 
@@ -387,6 +398,8 @@ exiftool -csv=pos.csv -overwrite_original D:\project\images\
 
 ## **7. 方案对比**
 
+> **默认首选是 [RealityScan 2.2 空三导出 COLMAP](./3dgs-realityscan.md)**（商业级 SfM + 平差，操作比 COLMAP GUI 简单）；下表保留三种不依赖 RealityScan 的备选。
+
 | | 方案一 Python 脚本 | 方案二 COLMAP GUI | 方案三 WebODM |
 |--|-----------------|------------------|--------------|
 | 费用 | 免费 | 免费 | 免费 |
@@ -405,13 +418,14 @@ exiftool -csv=pos.csv -overwrite_original D:\project\images\
 
 | 场景 | 推荐方案 |
 |------|---------|
-| **RTK 机型（带厘米级 XMP），求快** | **方案一 Python 脚本（首选）** |
-| 普通 GPS 机型、要更高几何精度 | 方案二 COLMAP GUI |
+| **默认首选、追求精度** | **RealityScan 2.2 空三 → 导出 COLMAP → DIVSHOT**（[详见](./3dgs-realityscan.md)） |
+| **RTK 机型、无软件环境、求快** | **方案一 Python 脚本 v5**（秒级） |
+| 普通 GPS 机型、要更高几何精度 | 方案二 COLMAP GUI（或直接用 RealityScan） |
 | 想要 Web 界面 | 方案三 WebODM（需额外格式转换） |
 | 已有 PPK 数据 | 方案一/二 + PPK → exiftool 升级 EXIF 精度 |
 | 已有 DJI Terra 授权 | DJI Terra 一体化（PPK + 空三 + GS 一条龙） |
 
-**无论选哪条路，最终都是同一个终点：**COLMAP 格式的 `cameras.bin` + `images.bin`（+ `points3D.bin`）→ DIVSHOT External Camera Pose → 高斯泼溅训练。
+**无论选哪条路，最终都是同一个终点：**COLMAP 格式的相机位姿（`cameras` + `images` + 可选 `points3D`，bin / txt 均可）→ DIVSHOT External Camera Pose → 高斯泼溅训练。
 
 ---
 
@@ -419,9 +433,6 @@ exiftool -csv=pos.csv -overwrite_original D:\project\images\
 
 | 文件 | 作用 |
 |------|------|
-| `dji_exif_to_colmap.py` | 主脚本，DJI EXIF/XMP → COLMAP binary (v4) |
-| `compare_bin.py` | 对比两套 COLMAP 输出的位姿差异 |
-| `analyze_gold.py` | 分析参考模型（Gold）的详细特征 |
-| `analyze_plane.py` | 检查相机是否共面（诊断"乱飞"问题） |
-| `analyze_rotation.py` | 分析旋转矩阵约定 |
-| `check_names.py` | 核对两套数据的图片名是否一致 |
+| `dji_exif_to_colmap_v5.py` | 主脚本（当前版本），DJI EXIF/XMP → COLMAP binary；v5 修复航向叠加 BUG、内参优先取 XMP 自标定值 |
+
+> 对比诊断用的辅助脚本（`compare_bin.py`、`analyze_gold.py`、`analyze_plane.py`、`analyze_rotation.py`、`check_names.py` 等）已移到 `cesium-map-sdk/tools/dji-exif-to-colmap/diagnostics/`，仓库里不再随附。

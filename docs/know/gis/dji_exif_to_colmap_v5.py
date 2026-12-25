@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 """
-DJI EXIF/XMP → COLMAP Binary Converter (v4)
+DJI EXIF/XMP → COLMAP Binary Converter (v5)
 =============================================
 从大疆航拍照片中提取 RTK GPS 坐标 + 云台/飞行姿态（XMP），
 生成 COLMAP 二进制格式的 cameras.bin + images.bin + points3D.bin，
 供 DIVSHOT "External Camera Pose" 直接使用。
+
+v5 改动:
+  - **修复相机航向 BUG**: DJI 的 GimbalYawDegree 已是世界系(指北)的绝对航向，
+    v4 用 `FlightYawDegree + GimbalYawDegree` 叠加，导致每张图绕竖轴多转了约 90°
+    (M3E 下视: FlightYaw=83°, GimbalYaw=-97°, GimbalRoll=180°；只有直接用云台
+    yaw/pitch/roll 才能还原正确朝向)。现改为 yaw=gimbal_yaw(缺失才回退 flight_yaw)
+  - **优先使用 XMP 自标定内参**: CalibratedFocalLength / CalibratedOpticalCenterX/Y
+    (像素单位)，替代 24mm 等效换算的近似焦距 (本样本 3725.15px vs 旧 3520px，视场差 5.8%)
 
 v4 改动:
   - **坐标归一化**: 默认自动将 GPS ENU 坐标平移到原点 + 统一缩放到 ~10m 范围
@@ -23,9 +31,9 @@ v2 改动:
   - 用 ENU 局部坐标系替代 UTM（更精确，无跨带问题）
 
 用法:
-    python dji_exif_to_colmap.py -i D:\\photos\\ -o D:\\output\\
-    python dji_exif_to_colmap.py -i D:\\photos\\ -o D:\\output\\ -j 16
-    python dji_exif_to_colmap.py -i D:\\photos\\ -o D:\\output\\ --no-normalize
+    python dji_exif_to_colmap_v5.py -i D:\\photos\\ -o D:\\output\\
+    python dji_exif_to_colmap_v5.py -i D:\\photos\\ -o D:\\output\\ -j 16
+    python dji_exif_to_colmap_v5.py -i D:\\photos\\ -o D:\\output\\ --no-normalize
 
 依赖: pip install piexif numpy
 """
@@ -193,6 +201,7 @@ def extract_metadata(image_path):
         'flight_yaw': None, 'flight_pitch': None, 'flight_roll': None,
         'gimbal_yaw': None, 'gimbal_pitch': None, 'gimbal_roll': None,
         'focal_35mm': None, 'focal_mm': None,
+        'cal_f_px': None, 'cal_cx': None, 'cal_cy': None,
         'rtk_std_lat': None, 'rtk_std_lon': None, 'rtk_std_hgt': None,
         'gps_status': None,
         'error': None,
@@ -254,9 +263,17 @@ def extract_metadata(image_path):
         try: result['gimbal_roll'] = float(xmp['GimbalRollDegree'])
         except ValueError: pass
 
-    # 焦距
-    if 'FocalLength' in xmp:
-        try: result['focal_mm'] = float(xmp['FocalLength'])
+    # 注意: XMP 的 FocalLength 是像素焦距(同 CalibratedFocalLength)，不是毫米，别再塞进 focal_mm
+
+    # XMP 自标定内参 (像素单位，DJI 直接写入)
+    if 'CalibratedFocalLength' in xmp:
+        try: result['cal_f_px'] = float(xmp['CalibratedFocalLength'])
+        except ValueError: pass
+    if 'CalibratedOpticalCenterX' in xmp:
+        try: result['cal_cx'] = float(xmp['CalibratedOpticalCenterX'])
+        except ValueError: pass
+    if 'CalibratedOpticalCenterY' in xmp:
+        try: result['cal_cy'] = float(xmp['CalibratedOpticalCenterY'])
         except ValueError: pass
 
     # ── EXIF (后备 GPS + 焦距) ──
@@ -559,9 +576,13 @@ def process_images(image_dir, output_dir, num_workers=8, existing_points=None,
     w, h = first['width'], first['height']
     focal_35 = first['focal_35mm']
     focal_mm = first['focal_mm']
+    cal_f_px = first['cal_f_px']
 
-    # 计算 pixel focal length
-    if focal_35 is not None and w > 0:
+    # 计算 pixel focal length (优先 XMP 自标定值，像素单位)
+    if cal_f_px is not None and cal_f_px > 0:
+        f_px = cal_f_px
+        cam_source = f"XMP CalibratedFocalLength={cal_f_px:.2f}px"
+    elif focal_35 is not None and w > 0:
         f_px = w * focal_35 / 36.0
         cam_source = f"35mm等效={focal_35}mm"
     elif focal_mm is not None and w > 0:
@@ -575,8 +596,8 @@ def process_images(image_dir, output_dir, num_workers=8, existing_points=None,
         f_px = max(w, h) * 1.2
         cam_source = "估算(对角线×1.2)"
 
-    cx = w / 2.0
-    cy = h / 2.0
+    cx = first['cal_cx'] if first['cal_cx'] is not None else w / 2.0
+    cy = first['cal_cy'] if first['cal_cy'] is not None else h / 2.0
     k = 0.0
 
     print(f"[INFO] 相机内参: f={f_px:.1f}px, cx={cx:.1f}, cy={cy:.1f}, "
@@ -594,9 +615,6 @@ def process_images(image_dir, output_dir, num_workers=8, existing_points=None,
         alt = m['alt'] if m['alt'] is not None else ref_alt
         e, n, u = gps_to_enu(m['lat'], m['lon'], alt, ref_lat, ref_lon, ref_alt)
 
-        flight_yaw = m['flight_yaw'] if m['flight_yaw'] is not None else 0.0
-        gimbal_yaw = m['gimbal_yaw'] if m['gimbal_yaw'] is not None else 0.0
-
         if m['gimbal_pitch'] is not None:
             total_pitch = m['gimbal_pitch']
         else:
@@ -607,7 +625,12 @@ def process_images(image_dir, output_dir, num_workers=8, existing_points=None,
         else:
             total_roll = m['flight_roll'] if m['flight_roll'] is not None else 0.0
 
-        total_yaw = flight_yaw + gimbal_yaw
+        # v5: DJI GimbalYawDegree 是世界系绝对航向(带 roll=180 翻转)，不能与 FlightYaw 相加
+        if m['gimbal_yaw'] is not None:
+            total_yaw = m['gimbal_yaw']
+        else:
+            total_yaw = m['flight_yaw'] if m['flight_yaw'] is not None else 0.0
+
         qw, qx, qy, qz, R_w2c = angles_to_w2c_quat(total_yaw, total_pitch, total_roll)
 
         pose_data.append({
@@ -713,15 +736,15 @@ def process_images(image_dir, output_dir, num_workers=8, existing_points=None,
 
 def main():
     parser = argparse.ArgumentParser(
-        description='DJI EXIF/XMP → COLMAP Binary (v4)',
+        description='DJI EXIF/XMP → COLMAP Binary (v5)',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
-  python dji_exif_to_colmap.py -i D:/photos/ -o D:/output/
-  python dji_exif_to_colmap.py -i D:/photos/ -o D:/output/ -j 16
-  python dji_exif_to_colmap.py -i D:/photos/ -o D:/output/ -p D:/colmap/sparse/0/points3D.bin
-  python dji_exif_to_colmap.py -i D:/photos/ -o D:/output/ --no-normalize
-  python dji_exif_to_colmap.py -i D:/photos/ -o D:/output/ --target-extent 5.0
+  python dji_exif_to_colmap_v5.py -i D:/photos/ -o D:/output/
+  python dji_exif_to_colmap_v5.py -i D:/photos/ -o D:/output/ -j 16
+  python dji_exif_to_colmap_v5.py -i D:/photos/ -o D:/output/ -p D:/colmap/sparse/0/points3D.bin
+  python dji_exif_to_colmap_v5.py -i D:/photos/ -o D:/output/ --no-normalize
+  python dji_exif_to_colmap_v5.py -i D:/photos/ -o D:/output/ --target-extent 5.0
         """
     )
     parser.add_argument('-i', '--input', required=True,

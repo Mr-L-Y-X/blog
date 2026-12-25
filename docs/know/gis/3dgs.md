@@ -105,6 +105,7 @@ NeRF需要沿光线密集采样并通过神经网络推理每条射线的颜色�
 | [Mipmap软件 + 训练](./3dgs-mipmap.md) | 先用Mipmap软件构建空三，再输入3DGS进行训练 | 待补充 |
 | [Postshot](./3dgs-postshot.md) | 专业的3DGS训练软件，提供图形化界面 | 收费 |
 | [DIVSHOT](./3dgs-divshot.md) | 国人开发的免费3DGS训练软件 | 免费 |
+| [RealityScan + DIVSHOT](./3dgs-realityscan.md) | RealityScan 2.2 软件空三导出 COLMAP，再给 DIVSHOT 训练（精度优先，推荐） | 年收入 < 100 万美元免费 |
 
 ::: tip
 以上四种方式的详细操作与踩坑记录见对应文章。
