@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>新塘村 3DGS LOD 预览</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cesium@1.148.1/Build/Cesium/Widgets/widgets.css">
+<style>
+  html, body, #cesiumContainer { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; }
+  #tip { position: absolute; left: 12px; top: 12px; z-index: 10; background: rgba(0,0,0,.55);
+         color: #fff; font: 13px/1.6 system-ui, sans-serif; padding: 8px 12px; border-radius: 6px; }
+</style>
+<script>window.CESIUM_BASE_URL = 'https://cdn.jsdelivr.net/npm/cesium@1.148.1/Build/Cesium/';</script>
+<script src="https://cdn.jsdelivr.net/npm/cesium@1.148.1/Build/Cesium/Cesium.js"></script>
+</head>
+<body>
+<div id="cesiumContainer"></div>
+<div id="tip">新塘村 3DGS LOD · 左键旋转 / 滚轮缩放<br>经纬度可用 URL 参数覆盖：?lon=115.9&lat=28.7&h=30&heading=0</div>
+<script>
+(async () => {
+  const q = new URLSearchParams(location.search);
+  const lon = parseFloat(q.get('lon') || '115.9');
+  const lat = parseFloat(q.get('lat') || '28.7');
+  const h = parseFloat(q.get('h') || '30');
+  const heading = Cesium.Math.toRadians(parseFloat(q.get('heading') || '0'));
+
+  const viewer = new Cesium.Viewer('cesiumContainer', {
+    baseLayer: false, baseLayerPicker: false, geocoder: false, timeline: false,
+    animation: false, homeButton: false, sceneModePicker: false,
+    navigationHelpButton: false, fullscreenButton: false, infoBox: false,
+    selectionIndicator: false, terrainProvider: new Cesium.EllipsoidTerrainProvider()
+  });
+  viewer.scene.globe.baseColor = Cesium.Color.fromCssColorString('#3a4a5a');
+  viewer.scene.backgroundColor = Cesium.Color.fromCssColorString('#1b2430');
+
+  const tileset = await Cesium.Cesium3DTileset.fromUrl('tileset.json');
+  const enu = Cesium.Transforms.eastNorthUpToFixedFrame(Cesium.Cartesian3.fromDegrees(lon, lat, h));
+  const rotZ = Cesium.Matrix4.fromRotationTranslation(Cesium.Matrix3.fromRotationZ(heading));
+  tileset.modelMatrix = Cesium.Matrix4.multiply(enu, rotZ, new Cesium.Matrix4());
+  tileset.maximumScreenSpaceError = 4;
+  tileset.maximumMemoryUsage = 256;
+  viewer.scene.primitives.add(tileset);
+  await viewer.zoomTo(tileset);
+  window.tileset = tileset;
+  window.viewer = viewer;
+})();
+</script>
+</body>
+</html>
